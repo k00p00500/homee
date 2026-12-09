@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>demo</title>
+<meta name="claude:search" content="A full-screen black background where tens of thousands of glowing white, grey and faint green particles form a slowly drifting torus that scatters around the cursor. There is no text or menu, only the particle field, meant as a backdrop for a personal homepage.">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+#gl{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);display:block;cursor:grab;touch-action:none}
+#gl.drag{cursor:grabbing}
+/* 아주 은은한 조명: 위쪽에서 살짝 내려오는 무채색 빛 */
+.light{position:fixed;inset:0;pointer-events:none;
+  background:radial-gradient(ellipse 65% 55% at 50% 38%,rgba(255,255,255,.045) 0%,rgba(255,255,255,.018) 40%,transparent 72%)}
+/* 페이지 넘어갈 때 덮이는 검은 막 */
+.fade{position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;transition:opacity .5s ease-in}
+.fade.on{opacity:1}
+/* 클릭할 수 있는 입자: 또렷한 점 몇 개가 불규칙하게 뭉쳐 떠다니는 작은 무리 (원형 장식 없음) */
+.hot{position:fixed;left:0;top:0;width:44px;height:44px;margin:-22px 0 0 -22px;border:0;padding:0;background:none;cursor:pointer;z-index:3;
+  transition:opacity .4s;-webkit-tap-highlight-color:transparent}
+.hot:focus-visible{outline:none}
+/* 클릭 입자 주변의 은은한 빛무리 (클릭 영역과 별개, 마우스 통과) */
+.halo{position:fixed;left:0;top:0;width:160px;height:160px;margin:-80px 0 0 -80px;pointer-events:none;z-index:2;border-radius:50%;
+  /* 탁해 보이지 않게: 회녹색 대신 순수한 흰빛, 가운데만 살짝 밝고 바깥은 아주 길게 서서히 사라짐 */
+  /* 가운데는 흰빛, 바깥으로 갈수록 맑은 녹빛이 살짝 */
+  background:radial-gradient(circle,rgba(255,255,255,.09) 0%,rgba(225,255,236,.048) 8%,rgba(160,240,190,.024) 20%,
+    rgba(130,230,170,.012) 34%,rgba(120,225,160,.004) 50%,rgba(120,225,160,0) 68%);
+  mix-blend-mode:plus-lighter}
+.halo>i{display:block;width:100%;height:100%;border-radius:50%;background:inherit;animation:halo 5.5s ease-in-out infinite;opacity:.0}
+@keyframes halo{0%,100%{opacity:0}50%{opacity:.6}}
+/* 마우스가 닿으면 같은 빛을 한 겹 더 겹쳐 밝아짐 */
+.halo>b{position:absolute;inset:0;border-radius:50%;opacity:0;transition:opacity .5s ease;
+  background:radial-gradient(circle,rgba(255,255,255,.27) 0%,rgba(225,255,236,.15) 8%,rgba(160,240,190,.075) 20%,
+    rgba(130,230,170,.036) 34%,rgba(120,225,160,.012) 50%,rgba(120,225,160,0) 68%)}   /* 마우스가 닿으면 평소의 4배 정도로 밝아짐 */
+.halo.lit>b{opacity:1;transform:scale(1.08);transition:opacity .35s ease,transform .6s ease}
+@media (prefers-reduced-motion:reduce){.halo>i{animation:none}}
+</style>
+</head>
+<body>
+<div class="light" aria-hidden="true"></div>
+<div class="fade" id="fade" aria-hidden="true"></div>
+<canvas id="gl" aria-hidden="true"></canvas>
+<div id="hots"></div>
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js";
+/* 마우스 반응 값 (슬라이더로 직접 고른 값) */
+/* 클릭할 수 있는 밝은 입자들: page = 넘어갈 파일 이름 (같은 나루 사이트), u = 도넛 둘레 위치(0~1), lift = 도넛 몸통 중심에서 떨어진 정도 (0 = 몸통 한가운데) */
+/* 페이지 이동 켜기/끄기: false면 클릭해도 넘어가지 않고 효과만 보여준 뒤 제자리로 돌아옴 */
+const NAVIGATE = true;
+const HOTSPOTS = [
+  {page:"page1.html", label:"페이지 1로 들어가기", u:.08, lift:.15},
+  {page:"page2.html", label:"페이지 2로 들어가기", u:.42, lift:.3},
+  {page:"page3.html", label:"페이지 3으로 들어가기", u:.71, lift:.05}
+];
+const TUNE = {
+  rad: 2.00,     // 반응 범위
+  push: 0.15,    // 밀어내기 (구멍)
+  spray: 0.17,   // 흩날림
+  soft: 0.95,    // 경계 부드러움
+  jit: 0.38,     // 경계 흩뜨림
+  fade: 0.08,    // 투명도
+  attack: 0.23,  // 퍼지는 속도
+  back: 0.16     // 돌아오는 속도
+};
+{
+/* ---------- 입자 도넛 ---------- */
+if(THREE){
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const cv = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({canvas:cv, antialias:false, alpha:true});
+renderer.setClearColor(0x000000,0);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45,1,.1,50); camera.position.z = 6;
+
+const MOBILE = matchMedia('(pointer: coarse)').matches || Math.min(screen.width,screen.height) < 600;
+const N = MOBILE ? 70000 : 190000;
+const pos = new Float32Array(N*3), aR = new Float32Array(N), aS = new Float32Array(N), aU = new Float32Array(N), aTh = new Float32Array(N);
+const R = 1.6, ELX = 1.38, ELY = .82;   // 타원 비율 (가로, 세로)
+for(let i=0;i<N;i++){
+  let x,y,z;
+  if(Math.random() < .02){                     // 주변에 흩어진 먼지
+    const a=Math.random()*6.283, b=Math.acos(2*Math.random()-1), r=2+Math.random()*2.2;
+    x=r*Math.sin(b)*Math.cos(a); y=r*Math.sin(b)*Math.sin(a); z=r*Math.cos(b)*.6;
+  }else{
+    const u=Math.random()*6.283, v=Math.random()*6.283;
+    // 둘레를 따라 두께가 크게 달라짐: 굵게 부푼 곳, 가늘게 조여진 곳
+    let th = 1 + .3*Math.sin(2*u+.7) + .1*Math.sin(3*u+1.9) + .1*Math.sin(u+2.3);   // 낮은 주파수만: 매끄러운 굵기 변화
+    th = Math.max(.5, th);
+    let rr = .74*th*(1 + .03*Math.sin(2*u+1.2)*Math.cos(2*v));
+    rr *= 1 - Math.pow(Math.random(),3)*.22;       // 겉면에 더 촘촘하게
+    const flat = .9 + .15*Math.pow(Math.sin(u*1.5+.4),2);  // 단면이 납작했다 둥글었다
+    const tw = u*1.5;                                     // 단면이 비틀리며 돎
+    const cv_ = Math.cos(v+tw), sv_ = Math.sin(v+tw)*flat;
+    x=(R*ELX+rr*cv_)*Math.cos(u); y=(R*ELY+rr*cv_)*Math.sin(u); z=rr*sv_;
+    aU[i]=u; aTh[i]=th;   // 셰이더에서 두께를 시간에 따라 다시 계산하려고 저장
+  }
+  pos[i*3]=x; pos[i*3+1]=y; pos[i*3+2]=z;
+  aR[i]=Math.random();
+  const sr=Math.random();   // 대부분 작고, 가끔 큰 입자
+  aS[i]= sr<.6 ? .3+Math.random()*.5 : sr<.92 ? .8+Math.random()*.8 : 1.6+Math.pow(Math.random(),2)*2.4;
+}
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+geo.setAttribute('aR', new THREE.BufferAttribute(aR,1));
+geo.setAttribute('aU', new THREE.BufferAttribute(aU,1));
+geo.setAttribute('aTh', new THREE.BufferAttribute(aTh,1));
+geo.setAttribute('aS', new THREE.BufferAttribute(aS,1));
+
+const uni = {t:{value:0}, mouse:{value:new THREE.Vector3(99,99,0)}, mStr:{value:0}, px:{value:12}, ms:{value:1}, uRad:{value:.75}, uPush:{value:.45}, uSpray:{value:.15}, uSoft:{value:2}, uJit:{value:0}, uFade:{value:.25}};
+const mat = new THREE.ShaderMaterial({
+  uniforms:uni, transparent:true, depthWrite:false, blending:THREE.AdditiveBlending,
+  vertexShader:`
+vec3 mod289(vec3 x){return x-floor(x*(1./289.))*289.;}
+vec4 mod289(vec4 x){return x-floor(x*(1./289.))*289.;}
+vec4 permute(vec4 x){return mod289(((x*34.)+1.)*x);}
+vec4 tis(vec4 r){return 1.79284291400159-.85373472095314*r;}
+float snoise(vec3 v){
+ const vec2 C=vec2(1./6.,1./3.);const vec4 D=vec4(0.,.5,1.,2.);
+ vec3 i=floor(v+dot(v,C.yyy));vec3 x0=v-i+dot(i,C.xxx);
+ vec3 g=step(x0.yzx,x0.xyz);vec3 l=1.-g;vec3 i1=min(g.xyz,l.zxy);vec3 i2=max(g.xyz,l.zxy);
+ vec3 x1=x0-i1+C.xxx;vec3 x2=x0-i2+C.yyy;vec3 x3=x0-D.yyy;i=mod289(i);
+ vec4 p=permute(permute(permute(i.z+vec4(0.,i1.z,i2.z,1.))+i.y+vec4(0.,i1.y,i2.y,1.))+i.x+vec4(0.,i1.x,i2.x,1.));
+ vec3 ns=.142857142857*D.wyz-D.xzx;vec4 j=p-49.*floor(p*ns.z*ns.z);
+ vec4 x_=floor(j*ns.z);vec4 y_=floor(j-7.*x_);vec4 x=x_*ns.x+ns.yyyy;vec4 y=y_*ns.x+ns.yyyy;
+ vec4 h=1.-abs(x)-abs(y);vec4 b0=vec4(x.xy,y.xy);vec4 b1=vec4(x.zw,y.zw);
+ vec4 s0=floor(b0)*2.+1.;vec4 s1=floor(b1)*2.+1.;vec4 sh=-step(h,vec4(0.));
+ vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy;vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+ vec3 p0=vec3(a0.xy,h.x);vec3 p1=vec3(a0.zw,h.y);vec3 p2=vec3(a1.xy,h.z);vec3 p3=vec3(a1.zw,h.w);
+ vec4 nm=tis(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));p0*=nm.x;p1*=nm.y;p2*=nm.z;p3*=nm.w;
+ vec4 m=max(.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.);m=m*m;
+ return 42.*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));}
+attribute float aR; attribute float aS; attribute float aU; attribute float aTh;
+uniform float t; uniform vec3 mouse; uniform float mStr; uniform float px; uniform float ms; uniform float uRad; uniform float uPush; uniform float uSpray; uniform float uSoft; uniform float uJit; uniform float uFade;
+varying float vA; varying float vC;
+void main(){
+  vec3 p = position;
+  // 두께가 시간에 따라 살아 움직임: 굵은 곳이 둘레를 따라 천천히 흘러가고 부풀었다 줄었다 함
+  if(aTh > 0.){
+    float u = aU;
+    vec3 c = vec3(${(1.6*1.38).toFixed(4)}*cos(u), ${(1.6*.82).toFixed(4)}*sin(u), 0.);
+    float th = 1. + .18*sin(2.*u+.7+t*.22) + .06*sin(3.*u+1.9-t*.17) + .06*sin(u+2.3+t*.11)
+             + .05*sin(t*.3+u*.5);
+    th = max(.65, th);
+    p = c + (p-c)*(th/aTh);
+    // 가장자리(겉면) 입자일수록 더 자유롭게 흐름: 물결치듯 밀려 나갔다 들어오고, 옆으로 흘러감
+    vec3 off = p - c;
+    float edge = smoothstep(.8, 1., length(off)/(.74*th*1.03));
+    vec3 fq = p*.75;
+    vec3 flow = vec3(snoise(fq+vec3(t*.18,0.,0.)), snoise(fq+vec3(0.,t*.18,5.)), snoise(fq+vec3(9.,0.,t*.18)));
+    float puff = .5+.5*snoise(p*1.1+vec3(t*.22));
+    p += flow*edge*.12 + normalize(off+1e-4)*edge*puff*.14;
+  }
+  // 큰 덩어리째 꿀렁이는 변형 + 흐르듯 휘는 변형
+  // 낮은 주파수로만 크게 천천히 꿀렁임 (잔주름 없이 매끄럽게)
+#ifndef HOT
+  float n = snoise(p*.4+vec3(0.,0.,t*.1));
+  p += normalize(p+1e-4)*n*.2;
+  vec3 q = p*.5 + t*.06;
+  p += vec3(snoise(q), snoise(q+11.3), snoise(q+23.7))*.1;
+#endif
+  // 입자마다 제각각 천천히 떠도는 길 (서로 다른 방향, 다른 속도)
+  float sp = .08 + fract(aR*37.1)*.14;
+  vec3 seed = vec3(aR*91.7, aR*53.3, aR*17.9);
+  vec3 wander = vec3(snoise(seed+vec3(t*sp,0.,0.)), snoise(seed+vec3(0.,t*sp,7.)), snoise(seed+vec3(13.,0.,t*sp)));
+  float free = step(.9, fract(aR*7.3));            // 10%는 무리에서 좀 더 멀리 떠돎
+  p += wander*(.05 + fract(aR*13.7)*.05 + free*.22);
+  vec4 w = modelMatrix*vec4(p,1.);
+#ifdef HOT
+  float f = 0.;                                                   // 클릭 입자는 마우스에 반응하지 않음
+#else
+  vec2 dv = w.xy - mouse.xy; float d = length(dv);
+  // 마우스 반발
+  float rad = uRad*ms;                                            // 반응 범위
+  float dj = d*(1. - uJit*.5 + uJit*fract(aR*17.3));             // 경계 흩뜨림: 입자마다 거리 차이
+  float f = pow(1. - clamp(dj/rad, 0., 1.), uSoft)*mStr;          // 경계 부드러움: 지수가 클수록 가장자리가 부드럽게 약해짐
+  float vary = .8 + .4*fract(aR*41.7);
+  w.xy += normalize(dv+1e-4)*f*rad*uPush*vary;                    // 밀어내기 (구멍)
+  vec3 sprayDir = normalize(vec3(fract(aR*127.1)-.5, fract(aR*311.7)-.5, fract(aR*74.7)-.5) + 1e-4);
+  vec3 tq = w.xyz*1.2+t*.6;
+  w.xyz += (sprayDir*(.25+.75*fract(aR*53.9)) + vec3(snoise(tq), snoise(tq+5.), snoise(tq+9.))*.2)*f*rad*uSpray;   // 흩날림
+#endif
+  vec4 mv = viewMatrix*w;
+  gl_Position = projectionMatrix*mv;
+  gl_PointSize = min(px*aS/max(-mv.z,.3), 28.*px/13.);
+  float flick = .75+.25*sin(t*2.+aR*60.);
+  vA = (.25+aR*.75)*flick*mix(1.,.5,smoothstep(1.2,3.6,aS))*(1. - uFade*f); vC = aR;
+#ifdef HOT
+  vA = min(1., vA*1.4);                                           // 클릭 입자: 밝기만 1.4배 (눈에 덜 띄게)
+#endif   // 투명도
+}`,
+  fragmentShader:`
+varying float vA; varying float vC;
+void main(){
+  float d = length(gl_PointCoord-.5);
+  if(d>.5) discard;
+  float a = smoothstep(.5,.05,d)*vA;
+  // 하양 60% · 회색 37% · 녹색 3%
+  vec3 WHITE = vec3(1.), GRAY = vec3(.58,.6,.62), GREEN = vec3(.47,.84,.6);   // 녹색만 조금 더 선명하게
+  vec3 c = vC < .60 ? WHITE : (vC < .97 ? GRAY : GREEN);
+  gl_FragColor = vec4(c*a, a);
+}`
+});
+const pts = new THREE.Points(geo, mat);
+/* 클릭 입자: 도넛 입자와 똑같은 셰이더로 그림 (밝기 2.4배, 마우스 반응 없음만 다름) */
+const hotMat = new THREE.ShaderMaterial({uniforms:uni, vertexShader:mat.vertexShader, fragmentShader:mat.fragmentShader,
+  defines:{HOT:1}, transparent:true, depthWrite:false, blending:THREE.AdditiveBlending});
+const spin = new THREE.Group();   // 드래그로 돌리는 바깥 회전
+spin.add(pts); scene.add(spin);
+
+/* 뒤에 은은하게 깔리는 입자층 (멀리, 흐리게, 천천히) */
+const BN = MOBILE ? 1500 : 3500;
+const bpos = new Float32Array(BN*3), bR = new Float32Array(BN);
+for(let i=0;i<BN;i++){
+  bpos[i*3]=(Math.random()-.5)*30; bpos[i*3+1]=(Math.random()-.5)*18; bpos[i*3+2]=-3-Math.random()*12;
+  bR[i]=Math.random();
+}
+const bgeo = new THREE.BufferGeometry();
+bgeo.setAttribute('position', new THREE.BufferAttribute(bpos,3));
+bgeo.setAttribute('aR', new THREE.BufferAttribute(bR,1));
+const back = new THREE.Points(bgeo, new THREE.ShaderMaterial({
+  uniforms:{t:uni.t, px:uni.px}, transparent:true, depthWrite:false, blending:THREE.AdditiveBlending,
+  vertexShader:`attribute float aR; uniform float t; uniform float px; varying float vA; varying float vC;
+void main(){
+  vec3 p = position + vec3(sin(t*.04+aR*40.), cos(t*.035+aR*70.), sin(t*.03+aR*20.))*.5;
+  vec4 mv = modelViewMatrix*vec4(p,1.);
+  gl_Position = projectionMatrix*mv;
+  gl_PointSize = px*(.5+aR*1.1)/(-mv.z)*1.8;
+  vA = (.05+aR*.13)*(.65+.35*sin(t*.6+aR*90.)); vC = fract(aR*13.1);
+}`,
+  fragmentShader:`varying float vA; varying float vC;
+void main(){ float d=length(gl_PointCoord-.5); if(d>.5) discard;
+  vec3 c = vC < .6 ? vec3(1.) : vec3(.58,.6,.62);
+  float a=smoothstep(.5,0.,d)*vA; gl_FragColor=vec4(c*a,a); }`
+}));
+const backG = new THREE.Group(); backG.add(back); scene.add(backG);
+const Q0 = new THREE.Quaternion();
+
+/* 드래그해서 360도 회전 (관성 포함) */
+const AX = new THREE.Vector3(1,0,0), AY = new THREE.Vector3(0,1,0);
+let drag=null, vx=0, vy=0;
+/* 확대·축소: 휠, 두 손가락 핀치, +/- 키 */
+const ZMIN=2.2, ZMAX=12; let zoom=6;
+const setZoom = z => { zoom = Math.max(ZMIN, Math.min(ZMAX, z)); };
+cv.addEventListener('wheel', e=>{ e.preventDefault(); setZoom(zoom*Math.exp(e.deltaY*.0012)); }, {passive:false});
+const ptrs = new Map(); let pinch0=0, zoom0=6;
+const pdist = ()=>{ const [a,b]=[...ptrs.values()]; return Math.hypot(a.x-b.x,a.y-b.y); };
+cv.addEventListener('pointerdown', e=>{
+  ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  cv.setPointerCapture(e.pointerId);
+  if(ptrs.size===2){ drag=null; pinch0=pdist(); zoom0=zoom; return; }
+  drag={x:e.clientX,y:e.clientY}; vx=vy=0;
+  cv.classList.add('drag');
+});
+cv.addEventListener('pointermove', e=>{
+  if(ptrs.has(e.pointerId)) ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if(ptrs.size===2 && pinch0>0){ setZoom(zoom0*pinch0/Math.max(pdist(),1)); return; }
+  if(!drag) return;
+  const k = 1.8/Math.max(H,1), M = .04;
+  vx = Math.max(-M,Math.min(M,(e.clientX-drag.x)*k)); vy = Math.max(-M,Math.min(M,(e.clientY-drag.y)*k));
+  spin.rotateOnWorldAxis(AY, vx); spin.rotateOnWorldAxis(AX, vy);
+  drag.x=e.clientX; drag.y=e.clientY;
+});
+let going=false, goT=0, goH=null;   // goH: 누른 별무리
+cv.addEventListener('dblclick', ()=>{ if(going) return; spin.quaternion.identity(); vx=vy=0; setZoom(6); });
+function goNext(page, hot){
+  if(going) return;
+  going = true; goT = 0; vx=vy=0; goH = hot;
+  const fade = document.getElementById('fade');
+  setTimeout(()=>fade.classList.add('on'), 700);
+  setTimeout(()=>{
+    if(NAVIGATE){ location.href = page; return; }
+    // 미리보기: 넘어가지 않고 원래 화면으로 복귀
+    going = false; goH = null; camera.position.set(0, 0, zoom);
+    for(const h of hotBtns) h.b._halo.classList.remove('lit');
+    fade.classList.remove('on');
+  }, 1250);
+}
+/* 밝은 입자 버튼 만들기 */
+const hotsEl = document.getElementById('hots');
+const hotBtns = HOTSPOTS.map(h=>{
+  const hb = {b:null, local:new THREE.Vector3()};
+  const b = document.createElement('button');            // 보이지 않는 클릭 영역
+  b.className='hot'; b.type='button'; b.setAttribute('aria-label', h.label);
+  b.addEventListener('pointerdown', e=>e.stopPropagation());
+  b.addEventListener('click', ()=>goNext(h.page, hb));
+  b.addEventListener('pointerenter', ()=>b._halo.classList.add('lit'));
+  b.addEventListener('pointerleave', ()=>b._halo.classList.remove('lit'));
+  hotsEl.appendChild(b);
+  const halo = document.createElement('div'); halo.className='halo'; halo.setAttribute('aria-hidden','true');
+  halo.innerHTML='<i></i><b></b>'; hotsEl.appendChild(halo); b._halo = halo;
+  const u = h.u*Math.PI*2, rr = h.lift;   // 도넛 몸통 안쪽에 위치
+  hb.b = b; hb.local.set((R*ELX+rr)*Math.cos(u), (R*ELY+rr)*Math.sin(u), 0);
+  return hb;
+});
+/* 클릭 입자 점 8개씩: 크기·색·밝기 규칙은 도넛 입자와 같음 */
+{
+  const HN = HOTSPOTS.length*8;
+  const hp = new Float32Array(HN*3), hR = new Float32Array(HN), hS = new Float32Array(HN), hZ = new Float32Array(HN);
+  hotBtns.forEach((h,n)=>{ for(let k=0;k<8;k++){
+    const i=n*8+k;
+    hp[i*3]=h.local.x+(Math.random()-.5)*.08; hp[i*3+1]=h.local.y+(Math.random()-.5)*.08; hp[i*3+2]=(Math.random()-.5)*.08;
+    let r_; do{ r_=Math.random(); }while(fract(r_*7.3) >= .9);   // 무리에서 멀리 떠나는 10%는 제외 (클릭 위치와 어긋나지 않게)
+    hR[i]=r_;
+    const sr=Math.random(); hS[i]= sr<.6 ? .3+Math.random()*.5 : sr<.92 ? .8+Math.random()*.8 : 1.6+Math.pow(Math.random(),2)*2.4;
+  }});
+  const hg = new THREE.BufferGeometry();
+  hg.setAttribute('position', new THREE.BufferAttribute(hp,3));
+  hg.setAttribute('aR', new THREE.BufferAttribute(hR,1));
+  hg.setAttribute('aS', new THREE.BufferAttribute(hS,1));
+  hg.setAttribute('aU', new THREE.BufferAttribute(hZ,1));
+  hg.setAttribute('aTh', new THREE.BufferAttribute(hZ,1));
+  pts.add(new THREE.Points(hg, hotMat));                // 도넛과 같이 돌고 같이 움직임
+}
+function fract(x){ return x-Math.floor(x); }
+const tmpV = new THREE.Vector3(), camV = new THREE.Vector3(), goV = new THREE.Vector3();
+function placeHots(){
+  for(const h of hotBtns){
+    tmpV.copy(h.local).applyMatrix4(pts.matrixWorld);
+    camV.copy(tmpV).applyMatrix4(camera.matrixWorldInverse);
+    tmpV.project(camera);
+    const x=(tmpV.x*.5+.5)*W, y=(-tmpV.y*.5+.5)*H;
+    const vis = tmpV.z < 1 && !going;
+    h.b.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;
+    h.b.style.visibility = vis ? 'visible' : 'hidden';
+    // 빛무리: 도넛 입자처럼 거리에 따라 크기가 바뀜
+    const hs = (6/Math.max(.5, -camV.z))*uni.ms.value;
+    h.b._halo.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px) scale(${hs.toFixed(3)})`;
+    h.b._halo.style.visibility = (tmpV.z < 1 && (!going || h===goH)) ? 'visible' : 'hidden';
+    if(going && h===goH) h.b._halo.classList.add('lit');
+  }
+}
+const endDrag = e=>{ ptrs.delete(e.pointerId); if(ptrs.size<2) pinch0=0; drag=null; cv.classList.remove('drag'); };
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+addEventListener('keydown', e=>{
+  const s=.04;
+  if(e.key==='ArrowLeft') vx=-s; else if(e.key==='ArrowRight') vx=s;
+  else if(e.key==='ArrowUp') vy=-s; else if(e.key==='ArrowDown') vy=s;
+  else if(e.key==='+'||e.key==='=') setZoom(zoom*.85); else if(e.key==='-'||e.key==='_') setZoom(zoom/.85);
+});
+
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0,0,1),0), hit = new THREE.Vector3(), ndc = new THREE.Vector2();
+let target = 0, W=0, H=0, started=false;
+addEventListener('pointermove', e=>{
+  const r = cv.getBoundingClientRect();
+  ndc.set((e.clientX-r.left)/r.width*2-1, -((e.clientY-r.top)/r.height)*2+1);
+  ray.setFromCamera(ndc,camera);
+  ray.ray.intersectPlane(plane,hit);
+  if(!started){uni.mouse.value.copy(hit);started=true;}
+  target = 1;
+},{passive:true});
+
+function resize(){
+  // 브라우저 창 크기에 맞춰 캔버스와 도넛 크기를 조정
+  const vw=innerWidth, vh=innerHeight;
+  W=Math.round(vw); H=Math.round(vh);       // 모든 기기에서 브라우저 화면 전체를 채움
+  const dpr=Math.min(devicePixelRatio||1, MOBILE?1.5:2);
+  renderer.setPixelRatio(dpr); renderer.setSize(W,H,true);
+  camera.aspect=W/H; camera.updateProjectionMatrix();
+  uni.px.value = 10*dpr*(MOBILE ? .9 : Math.min(1.4, Math.max(.7, H/900)));
+  // 가로로 넓은 화면(16:10 이상)에서는 기본 크기, 창이 좁아질수록 가로폭에 맞게 줄임
+  const asp = W/H;
+  const k = Math.min(1, Math.max(.42, asp/1.6));
+  pts.scale.setScalar(1.28*k);
+  uni.ms.value = k;   // 마우스 반응 범위도 도넛과 같은 비율로
+  pts.position.set(0, 0, 0);
+}
+addEventListener('resize',resize); resize();
+
+let last=performance.now(), T=0;
+function frame(now){
+  const dt=Math.min(.05,(now-last)/1000); last=now; T+=dt;
+  uni.t.value=T;
+  uni.mouse.value.lerp(hit, .06);
+  uni.uRad.value=TUNE.rad; uni.uPush.value=TUNE.push; uni.uSpray.value=TUNE.spray;
+  uni.uSoft.value=TUNE.soft; uni.uJit.value=TUNE.jit; uni.uFade.value=TUNE.fade;
+  uni.mStr.value += (target-uni.mStr.value)*(target>uni.mStr.value ? TUNE.attack : TUNE.back);
+  target *= .95;
+  pts.rotation.set(1.05+Math.sin(T*.07)*.08, -.45+T*.03, .35+Math.sin(T*.05)*.05);
+  if(!drag && (Math.abs(vx)>1e-5 || Math.abs(vy)>1e-5)){
+    spin.rotateOnWorldAxis(AY, vx); spin.rotateOnWorldAxis(AX, vy);
+    vx*=.9; vy*=.9;
+  }
+  if(going && goH){                             // 누른 별무리 쪽으로 확대되며 다가감
+    goT += dt;
+    const k = Math.min(1, goT/1.2), ease = k*k*(3-2*k);
+    pts.updateMatrixWorld(true);
+    goV.copy(goH.local).applyMatrix4(pts.matrixWorld);
+    camera.position.x += (goV.x*ease - camera.position.x)*.2;
+    camera.position.y += (goV.y*ease - camera.position.y)*.2;
+    camera.position.z += ((zoom + (goV.z + .35 - zoom)*ease) - camera.position.z)*.2;
+    uni.mStr.value *= .9;
+  } else camera.position.z += (zoom-camera.position.z)*.1;
+  backG.quaternion.slerpQuaternions(Q0, spin.quaternion, .2);   // 회전 시 느리게 따라와 깊이감
+  renderer.render(scene,camera);
+  placeHots();
+  if(!reduce) requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+}
+}
+</script>
+</body>
+</html>
